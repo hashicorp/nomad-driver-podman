@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	"go.podman.io/common/libnetwork/types"
 	spec "github.com/opencontainers/runtime-spec/specs-go"
+	"go.podman.io/common/libnetwork/types"
 )
 
 // -------------------------------------------------------------------------------------------------------
