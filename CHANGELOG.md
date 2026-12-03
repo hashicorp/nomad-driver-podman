@@ -1,5 +1,8 @@
  ## UNRELEASED
-
+ 
+ SECURITY:
+ * build: Migrate to `go.podman.io/image/v5` and `go.podman.io/common`, removing the indirect dependency on `github.com/docker/docker` (CVE-2026-115538, CVE-2026-41567) [[GH-551](https://github.com/hashicorp/nomad-driver-podman/pull/551)]
+ 
  ## 0.6.6 (October 26, 2026)
 
 SECURITY:
