@@ -19,12 +19,6 @@ import (
 	"time"
 
 	"github.com/armon/circbuf"
-	nettypes "github.com/containers/common/libnetwork/types"
-	"github.com/containers/image/v5/docker"
-	dockerArchive "github.com/containers/image/v5/docker/archive"
-	ociArchive "github.com/containers/image/v5/oci/archive"
-	"github.com/containers/image/v5/pkg/shortnames"
-	"github.com/containers/image/v5/types"
 	"github.com/hashicorp/go-hclog"
 	version2 "github.com/hashicorp/go-version"
 	"github.com/hashicorp/nomad-driver-podman/api"
@@ -41,6 +35,12 @@ import (
 	pstructs "github.com/hashicorp/nomad/plugins/shared/structs"
 	spec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/ryanuber/go-glob"
+	nettypes "go.podman.io/common/libnetwork/types"
+	"go.podman.io/image/v5/docker"
+	dockerArchive "go.podman.io/image/v5/docker/archive"
+	ociArchive "go.podman.io/image/v5/oci/archive"
+	"go.podman.io/image/v5/pkg/shortnames"
+	"go.podman.io/image/v5/types"
 	"golang.org/x/sync/singleflight"
 )
 
