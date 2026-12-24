@@ -190,6 +190,33 @@ func (h *TaskHandle) runLogStreamer(ctx context.Context) {
 
 }
 
+// isContainerAlive reports whether the container process may still be running,
+// which means that its exit code is not available yet.
+func isContainerAlive(state *api.InspectContainerState) bool {
+	switch state.Status {
+	case "running", "paused", "stopping":
+		return true
+	default:
+		return state.Running
+	}
+}
+
+// setExitResult stores the post mortem infos of a terminated container.
+// The caller must hold stateLock if the handle is already shared.
+func (h *TaskHandle) setExitResult(state *api.InspectContainerState) {
+	h.completedAt = state.FinishedAt
+	h.exitResult.ExitCode = int(state.ExitCode)
+	if len(state.Error) > 0 {
+		h.exitResult.Err = errors.New(state.Error)
+		h.logger.Error("Container error", "container", h.containerID, "error", h.exitResult.Err)
+	}
+	if state.OOMKilled {
+		h.exitResult.OOMKilled = true
+		h.exitResult.Err = fmt.Errorf("Podman container killed by OOM killer")
+		h.logger.Error("Podman container killed by OOM killer", "container", h.containerID)
+	}
+}
+
 func (h *TaskHandle) runContainerMonitor() {
 
 	timer := time.NewTimer(0)
@@ -206,44 +233,32 @@ func (h *TaskHandle) runContainerMonitor() {
 
 		containerStats, statsErr := h.podmanClient.ContainerStats(h.driver.ctx, h.containerID)
 		if statsErr != nil {
-			gone := false
-			if errors.Is(statsErr, api.ErrContainerNotFound) {
-				gone = true
-			} else if errors.Is(statsErr, api.ErrContainerWrongState) {
-				gone = true
+			// Stats are metrics, not a lifecycle signal: how podman answers for a
+			// container that is not running changed several times (empty 200, 200
+			// with an error body, 409, 500), and it answers the same way while the
+			// container is still "stopping". Only inspect is authoritative.
+			inspectData, err := h.podmanClient.ContainerInspect(h.driver.ctx, h.containerID)
+			if err != nil && !errors.Is(err, api.ErrContainerNotFound) {
+				h.logger.Debug("Could not get container stats and state, will retry", "container", h.containerID, "error", err, "stats_error", statsErr)
+				continue
 			}
-			if gone {
-				h.logger.Debug("Container is not running anymore", "container", h.containerID, "error", statsErr)
-				// container was stopped, get exit code and other post mortem infos
-				inspectData, err := h.podmanClient.ContainerInspect(h.driver.ctx, h.containerID)
-				h.stateLock.Lock()
-				h.completedAt = time.Now()
-				if err != nil {
-					h.exitResult.Err = fmt.Errorf("Driver was unable to get the exit code. %s: %w", h.containerID, err)
-					h.logger.Error("Failed to inspect stopped container, can not get exit code", "container", h.containerID, "error", err)
-					h.exitResult.Signal = 0
-				} else {
-					h.exitResult.ExitCode = int(inspectData.State.ExitCode)
-					if len(inspectData.State.Error) > 0 {
-						h.exitResult.Err = errors.New(inspectData.State.Error)
-						h.logger.Error("Container error", "container", h.containerID, "error", h.exitResult.Err)
-					}
-					h.completedAt = inspectData.State.FinishedAt
-					if inspectData.State.OOMKilled {
-						h.exitResult.OOMKilled = true
-						h.exitResult.Err = fmt.Errorf("Podman container killed by OOM killer")
-						h.logger.Error("Podman container killed by OOM killer", "container", h.containerID)
-					}
-				}
+			if err == nil && isContainerAlive(inspectData.State) {
+				h.logger.Debug("Could not get container stats, container has not terminated yet", "container", h.containerID, "state", inspectData.State.Status, "error", statsErr)
+				continue
+			}
 
-				h.procState = drivers.TaskStateExited
-				h.stateLock.Unlock()
-				return
+			h.logger.Debug("Container is not running anymore", "container", h.containerID, "error", statsErr)
+			h.stateLock.Lock()
+			if err != nil {
+				h.completedAt = time.Now()
+				h.exitResult.Err = fmt.Errorf("Driver was unable to get the exit code. %s: %w", h.containerID, err)
+				h.logger.Error("Failed to inspect stopped container, can not get exit code", "container", h.containerID, "error", err)
+			} else {
+				h.setExitResult(inspectData.State)
 			}
-			// continue and wait for next cycle, it should eventually
-			// fall into the "TaskStateExited" case
-			h.logger.Debug("Could not get container stats, unknown error", "error", fmt.Sprintf("%#v", statsErr))
-			continue
+			h.procState = drivers.TaskStateExited
+			h.stateLock.Unlock()
+			return
 		}
 
 		h.stateLock.Lock()
