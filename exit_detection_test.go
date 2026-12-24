@@ -70,3 +70,36 @@ func TestPodmanDriver_ExitCode_GracefulStop(t *testing.T) {
 		})
 	}
 }
+
+// The exit result of a container which terminated while the driver was not
+// running must survive the recovery.
+func TestPodmanDriver_ExitCode_RecoverExited(t *testing.T) {
+	ci.Parallel(t)
+
+	for name, expected := range map[string]int{"success": 0, "failure": 42} {
+		t.Run(name, func(t *testing.T) {
+			script := "sleep 2; exit 0"
+			if expected != 0 {
+				script = "sleep 2; exit 42"
+			}
+			d, task, handle := startExitDetectionTask(t, script)
+			d.Kill()
+			time.Sleep(4 * time.Second)
+
+			recovered := podmanDriverHarness(t, nil)
+			defer recovered.Kill()
+			must.NoError(t, recovered.RecoverTask(handle))
+			defer func() { _ = recovered.DestroyTask(task.ID, true) }()
+
+			ch, err := recovered.WaitTask(context.Background(), task.ID)
+			must.NoError(t, err)
+			select {
+			case res := <-ch:
+				must.NoError(t, res.Err)
+				must.Eq(t, expected, res.ExitCode)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for the exit result")
+			}
+		})
+	}
+}

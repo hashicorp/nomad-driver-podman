@@ -484,7 +484,7 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 	case isContainerAlive(inspectData.State):
 		d.logger.Info("Recovered a still running container", "container", inspectData.State.Pid, "state", inspectData.State.Status)
 		h.procState = drivers.TaskStateRunning
-	case inspectData.State.Status == "exited":
+	case inspectData.State.Status == "exited" || inspectData.State.Status == "stopped":
 		// Are we allowed to restart a stopped container?
 		if d.config.RecoverStopped {
 			d.logger.Debug("Found a stopped container, try to start it", "container", inspectData.State.Pid, "podman client", podmanTaskSocketName)
@@ -495,7 +495,9 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 				h.procState = drivers.TaskStateRunning
 			}
 		} else {
-			// No, let's cleanup here to prepare for a StartTask()
+			// No, keep the exit result, it is lost once the container is removed
+			h.setExitResult(inspectData.State)
+			// and cleanup here to prepare for a StartTask()
 			d.logger.Debug("Found a stopped container, removing it", "container", inspectData.ID, "podman client", podmanTaskSocketName)
 			if err = taskPodmanClient.ContainerDelete(d.ctx, inspectData.ID, true, true); err != nil {
 				d.logger.Warn("Recovery cleanup failed", "task", handle.Config.ID, "container", inspectData.ID, "podman client", podmanTaskSocketName)
@@ -509,7 +511,10 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 
 	d.tasks.Set(handle.Config.ID, h)
 
-	go h.runContainerMonitor()
+	// a task that already exited has its final result, there is nothing to monitor
+	if h.procState != drivers.TaskStateExited {
+		go h.runContainerMonitor()
+	}
 	d.logger.Debug("Recovered container handle", "container", taskState.ContainerID, "podman client", podmanTaskSocketName)
 
 	return nil
