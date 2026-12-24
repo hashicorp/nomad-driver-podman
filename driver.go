@@ -481,8 +481,8 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 	}
 
 	switch {
-	case inspectData.State.Running:
-		d.logger.Info("Recovered a still running container", "container", inspectData.State.Pid)
+	case isContainerAlive(inspectData.State):
+		d.logger.Info("Recovered a still running container", "container", inspectData.State.Pid, "state", inspectData.State.Status)
 		h.procState = drivers.TaskStateRunning
 	case inspectData.State.Status == "exited":
 		// Are we allowed to restart a stopped container?
