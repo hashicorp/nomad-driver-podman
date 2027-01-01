@@ -26,8 +26,6 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-version"
-	"github.com/hashicorp/nomad-driver-podman/api"
-	"github.com/hashicorp/nomad-driver-podman/ci"
 	"github.com/hashicorp/nomad/client/taskenv"
 	"github.com/hashicorp/nomad/helper/testlog"
 	"github.com/hashicorp/nomad/helper/uuid"
@@ -37,6 +35,9 @@ import (
 	dtestutil "github.com/hashicorp/nomad/plugins/drivers/testutils"
 	spec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/shoenig/test/must"
+
+	"github.com/hashicorp/nomad-driver-podman/api"
+	"github.com/hashicorp/nomad-driver-podman/ci"
 )
 
 var (
@@ -1529,7 +1530,7 @@ func TestPodmanDriver_Mount(t *testing.T) {
 		"mount|grep check",
 	})
 	taskCfg.Volumes = []string{
-		// explicitly check that we can have more then one option
+		// explicitly check that we can have more than one option
 		"/tmp:/checka:ro,shared",
 		"/tmp:/checkb:private",
 		"/tmp:/checkc",
@@ -1605,6 +1606,99 @@ func TestPodmanDriver_Mount(t *testing.T) {
 	must.StrContains(t, tasklog, " on /checka type ")
 	must.StrContains(t, tasklog, " on /checkb type ")
 	must.StrContains(t, tasklog, " on /checkc type ")
+}
+
+func TestPodmanDriver_Mounts(t *testing.T) {
+	ci.Parallel(t)
+
+	taskCfg := newTaskConfig("", []string{
+		"sh",
+		"-c",
+		"mount|grep check",
+	})
+	taskCfg.Mounts = []PodmanMount{
+		{Type: "bind", Target: "/checka", Source: "/tmp", ReadOnly: true, Options: []string{"shared"}},
+		{Type: "tmpfs", Target: "/checkb", TmpfsOptions: PodmanTmpfsOptions{Mode: "0707"}},
+		// We create two different anonymous mounts
+		{Type: "volume", Target: "/checkc"},
+		{Type: "volume", Target: "/checkd", Source: uuid.Generate(), ReadOnly: true},
+	}
+
+	task := &drivers.TaskConfig{
+		ID:        uuid.Generate(),
+		Name:      "Mounts",
+		AllocID:   uuid.Generate(),
+		Resources: createBasicResources(),
+	}
+	must.NoError(t, task.EncodeConcreteDriverConfig(&taskCfg))
+
+	d := podmanDriverHarness(t, nil)
+	cleanup := d.MkAllocDir(task, true)
+	defer cleanup()
+
+	containerName := BuildContainerName(task)
+	_, _, err := d.StartTask(task)
+	must.NoError(t, err)
+
+	defer func() {
+		_ = d.DestroyTask(task.ID, true)
+	}()
+
+	waitCh, err := d.WaitTask(context.Background(), task.ID)
+	must.NoError(t, err)
+
+	select {
+	case <-waitCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Container did not exit in time")
+	}
+
+	inspectData, err := getPodmanDriver(t, d).defaultPodman.ContainerInspect(context.Background(), containerName)
+	must.NoError(t, err)
+
+	//TODO
+	oks := make([]bool, len(taskCfg.Mounts))
+
+	for _, mount := range inspectData.Mounts {
+		if !strings.HasPrefix(mount.Destination, "/check") {
+			continue
+		}
+		switch mount.Destination[len("/check")] {
+		case 'a':
+			must.Eq(t, "bind", mount.Type)
+			must.Eq(t, "/tmp", mount.Source)
+			must.False(t, mount.RW)
+			must.Eq(t, "shared", mount.Propagation)
+			oks[0] = true
+		case 'c':
+			must.Eq(t, "volume", mount.Type)
+			must.True(t, mount.RW)
+			oks[2] = true
+		case 'd':
+			must.Eq(t, "volume", mount.Type)
+			must.False(t, mount.RW)
+			oks[3] = true
+		default:
+			t.Fatalf("Unexpected mount: %q", mount.Destination)
+		}
+	}
+	for mountPoint, opts := range inspectData.HostConfig.Tmpfs {
+		switch mountPoint {
+		case "/checkb":
+			must.StrContains(t, opts, "mode=0707")
+			oks[1] = true
+		default:
+			continue
+		}
+	}
+	for i := range len(oks) {
+		must.True(t, oks[i], must.Sprintf("mount /check%c not present", 'a'+i))
+	}
+
+	tasklog := readStdoutLog(t, task)
+	for i := range len(taskCfg.Mounts) {
+		must.StrContains(t, tasklog, fmt.Sprintf(" on /check%c type ", 'a'+i))
+	}
 }
 
 // check default capabilities

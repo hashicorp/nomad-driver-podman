@@ -4,9 +4,13 @@
 package main
 
 import (
+	"fmt"
+
 	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/nomad-driver-podman/internal/hclcompat"
 	"github.com/hashicorp/nomad/plugins/shared/hclspec"
+	spec "github.com/opencontainers/runtime-spec/specs-go"
+
+	"github.com/hashicorp/nomad-driver-podman/internal/hclcompat"
 )
 
 var (
@@ -82,6 +86,24 @@ var (
 		"dns_servers":            hclspec.NewAttr("dns_servers", "list(string)", false),
 	})
 
+	taskMountBodySpec = hclspec.NewObject(map[string]*hclspec.Spec{
+		"type": hclspec.NewDefault(
+			hclspec.NewAttr("type", "string", false),
+			hclspec.NewLiteral("\"volume\""),
+		),
+		"target":   hclspec.NewAttr("target", "string", true),
+		"source":   hclspec.NewAttr("source", "string", false),
+		"readonly": hclspec.NewAttr("readonly", "bool", false),
+		"bind_options": hclspec.NewBlock("bind_options", false, hclspec.NewObject(map[string]*hclspec.Spec{
+			"propagation": hclspec.NewAttr("propagation", "string", false),
+		})),
+		"tmpfs_options": hclspec.NewBlock("tmpfs_options", false, hclspec.NewObject(map[string]*hclspec.Spec{
+			"size": hclspec.NewAttr("size", "number", false),
+			"mode": hclspec.NewAttr("mode", "string", false),
+		})),
+		"options": hclspec.NewAttr("options", "list(string)", false),
+	})
+
 	// taskConfigSpec is the hcl specification for the driver config section of
 	// a task within a job. It is returned in the TaskConfigSchema RPC.
 	taskConfigSpec = hclspec.NewObject(map[string]*hclspec.Spec{
@@ -128,6 +150,7 @@ var (
 		"memory_reservation": hclspec.NewAttr("memory_reservation", "string", false),
 		"memory_swap":        hclspec.NewAttr("memory_swap", "string", false),
 		"memory_swappiness":  hclspec.NewAttr("memory_swappiness", "number", false),
+		"mount":              hclspec.NewBlockList("mount", taskMountBodySpec),
 		"network_mode":       hclspec.NewAttr("network_mode", "string", false),
 		"ipc_mode":           hclspec.NewAttr("ipc_mode", "string", false),
 		"oom_score_adj":      hclspec.NewAttr("oom_score_adj", "number", false),
@@ -260,6 +283,7 @@ type TaskConfig struct {
 	Labels            hclcompat.MapStrStr `codec:"labels"`
 	MemoryReservation string              `codec:"memory_reservation"`
 	MemorySwap        string              `codec:"memory_swap"`
+	Mounts            []PodmanMount       `codec:"mount"`
 	NetworkMode       string              `codec:"network_mode"`
 	IPCMode           string              `codec:"ipc_mode"`
 	OOMScoreAdj       int16               `codec:"oom_score_adj"`
@@ -283,4 +307,70 @@ type TaskConfig struct {
 	UserNS            string              `codec:"userns"`
 	ShmSize           string              `codec:"shm_size"`
 	SecurityOpt       []string            `codec:"security_opt"`
+}
+
+// PodmanMount represents a mount option.
+//
+// See https://docs.podman.io/en/stable/markdown/podman-create.1.html#mount-type-type-type-specific-option
+//
+// Example:
+type PodmanMount struct {
+	// Type can be one of artifact, bind, devpts, glob, image, ramfs, tmpfs and volume (default)
+	Type         string             `codec:"type"`
+	Target       string             `codec:"target"`
+	Source       string             `codec:"source"`
+	Options      []string           `codec:"options"`
+	ReadOnly     bool               `codec:"readonly"`
+	BindOptions  PodmanBindOptions  `codec:"bind_options"`
+	TmpfsOptions PodmanTmpfsOptions `codec:"tmpfs_options"`
+}
+
+func (m *PodmanMount) PodmanOptions() []string {
+	o := m.Options
+
+	if m.ReadOnly {
+		o = append(o, "ro")
+	}
+
+	switch m.Type {
+	case "bind":
+		if m.BindOptions.Propagation != "" {
+			o = append(o, m.BindOptions.Propagation)
+		}
+	case "tmpfs", "ramfs":
+		if m.TmpfsOptions.SizeBytes != 0 {
+			o = append(o, fmt.Sprintf("size=%d", m.TmpfsOptions.SizeBytes))
+		}
+		if m.TmpfsOptions.Mode != "" {
+			o = append(o, fmt.Sprintf("mode=%s", m.TmpfsOptions.Mode))
+		}
+	}
+
+	return o
+}
+
+func (m *PodmanMount) toPodmanMount() (spec.Mount, error) {
+	pm := spec.Mount{
+		Type:        m.Type,
+		Destination: m.Target,
+		Source:      m.Source,
+		Options:     m.PodmanOptions(),
+	}
+
+	switch m.Type {
+	case "tmpfs", "ramfs":
+		pm.Source = pm.Type
+
+	}
+
+	return pm, nil
+}
+
+type PodmanBindOptions struct {
+	Propagation string `codec:"propagation"`
+}
+
+type PodmanTmpfsOptions struct {
+	SizeBytes int64  `codec:"size"`
+	Mode      string `codec:"mode"`
 }
