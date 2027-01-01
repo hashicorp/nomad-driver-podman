@@ -21,9 +21,6 @@ import (
 	"github.com/armon/circbuf"
 	"github.com/hashicorp/go-hclog"
 	version2 "github.com/hashicorp/go-version"
-	"github.com/hashicorp/nomad-driver-podman/api"
-	"github.com/hashicorp/nomad-driver-podman/registry"
-	"github.com/hashicorp/nomad-driver-podman/version"
 	"github.com/hashicorp/nomad/client/lib/cpustats"
 	"github.com/hashicorp/nomad/client/taskenv"
 	"github.com/hashicorp/nomad/drivers/shared/eventer"
@@ -42,6 +39,10 @@ import (
 	"go.podman.io/image/v5/pkg/shortnames"
 	"go.podman.io/image/v5/types"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/hashicorp/nomad-driver-podman/api"
+	"github.com/hashicorp/nomad-driver-podman/registry"
+	"github.com/hashicorp/nomad-driver-podman/version"
 )
 
 const (
@@ -671,6 +672,11 @@ func (d *Driver) StartTask(cfg *drivers.TaskConfig) (*drivers.TaskHandle, *drive
 		return nil, nil, err
 	}
 	createOpts.ContainerStorageConfig.Mounts = allMounts
+	allVolumes, err := d.containerVolumes(cfg, &podmanTaskConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	createOpts.ContainerStorageConfig.Volumes = allVolumes
 	createOpts.ContainerStorageConfig.Devices = make([]spec.LinuxDevice, len(podmanTaskConfig.Devices))
 	for idx, device := range podmanTaskConfig.Devices {
 		createOpts.ContainerStorageConfig.Devices[idx] = spec.LinuxDevice{Path: device}
@@ -1780,11 +1786,12 @@ func getSElinuxVolumeLabel(vc VolumeConfig, mc *drivers.MountConfig) string {
 	return vc.SelinuxLabel
 }
 
+// containerMounts returns an array of the non-volume mounts that the container should have.
 func (d *Driver) containerMounts(task *drivers.TaskConfig, driverConfig *TaskConfig) ([]spec.Mount, error) {
-	var binds []spec.Mount
-	binds = append(binds, spec.Mount{Source: task.TaskDir().SharedAllocDir, Destination: task.Env[taskenv.AllocDir], Type: "bind"})
-	binds = append(binds, spec.Mount{Source: task.TaskDir().LocalDir, Destination: task.Env[taskenv.TaskLocalDir], Type: "bind"})
-	binds = append(binds, spec.Mount{Source: task.TaskDir().SecretsDir, Destination: task.Env[taskenv.SecretsDir], Type: "bind"})
+	var mounts []spec.Mount
+	mounts = append(mounts, spec.Mount{Source: task.TaskDir().SharedAllocDir, Destination: task.Env[taskenv.AllocDir], Type: "bind"})
+	mounts = append(mounts, spec.Mount{Source: task.TaskDir().LocalDir, Destination: task.Env[taskenv.TaskLocalDir], Type: "bind"})
+	mounts = append(mounts, spec.Mount{Source: task.TaskDir().SecretsDir, Destination: task.Env[taskenv.SecretsDir], Type: "bind"})
 
 	// TODO support volume drivers
 	// https://github.com/containers/libpod/pull/4548
@@ -1792,15 +1799,15 @@ func (d *Driver) containerMounts(task *drivers.TaskConfig, driverConfig *TaskCon
 
 	if selinuxLabel := d.config.Volumes.SelinuxLabel; selinuxLabel != "" && !driverConfig.Privileged {
 		// Apply SELinux Label to each volume
-		for i := range binds {
-			binds[i].Options = append(binds[i].Options, selinuxLabel)
+		for i := range mounts {
+			mounts[i].Options = append(mounts[i].Options, selinuxLabel)
 		}
 	}
 
 	for _, userbind := range driverConfig.Volumes {
 		src, dst, mode, err := parseVolumeSpec(userbind)
 		if err != nil {
-			return nil, fmt.Errorf("invalid docker volume %q: %w", userbind, err)
+			return nil, fmt.Errorf("invalid podman volume %q: %w", userbind, err)
 		}
 
 		// Paths inside task dir are always allowed when using the default driver,
@@ -1830,7 +1837,46 @@ func (d *Driver) containerMounts(task *drivers.TaskConfig, driverConfig *TaskCon
 		if mode != "" {
 			bind.Options = append(bind.Options, strings.Split(mode, ",")...)
 		}
-		binds = append(binds, bind)
+		mounts = append(mounts, bind)
+	}
+
+	// create mounts for the mount blocks
+	for _, m := range driverConfig.Mounts {
+		podMount, err := m.toPodmanMount()
+		if err != nil {
+			return nil, err
+		}
+
+		switch podMount.Type {
+		case "glob":
+			// todo podman implements glob mounts by resolving the glob and adding a bind mount for each match
+			// see podman/pkg/specgenutil.getGlobMounts
+			return nil, fmt.Errorf("glob mounts are not currently implemented")
+		case "bind":
+			podMount.Source = expandPath(task.TaskDir().Dir, podMount.Source)
+			if !d.config.Volumes.Enabled {
+				if err := escapesParentDir(task.AllocDir, podMount.Source); err != nil {
+					return nil, fmt.Errorf("volumes are disabled; cannot mount host path: %q", podMount.Source)
+				}
+			}
+			if selinuxLabel := d.config.Volumes.SelinuxLabel; selinuxLabel != "" && !driverConfig.Privileged {
+				podMount.Options = append(podMount.Options, selinuxLabel)
+			}
+		case "volume":
+			if !d.config.Volumes.Enabled && podMount.Type == "volume" {
+				return nil, fmt.Errorf("volumes are disabled; cannot mount volume: %q", podMount.Source)
+			}
+			// Do not add the volumes here as they'll be added in the namedVolume section
+			continue
+		case "tmpfs":
+			// tmpfs mounts don't break the sandbox, so no need for a volumes check
+		default:
+			if !d.config.Volumes.Enabled {
+				return nil, fmt.Errorf("volumes are disabled; cannot mount volume: %q", podMount.Source)
+			}
+		}
+
+		mounts = append(mounts, podMount)
 	}
 
 	// create binds for host volumes, CSI plugins, and CSI volumes
@@ -1859,7 +1905,7 @@ func (d *Driver) containerMounts(task *drivers.TaskConfig, driverConfig *TaskCon
 			bind.Options = append(bind.Options, selinuxLabel)
 		}
 
-		binds = append(binds, bind)
+		mounts = append(mounts, bind)
 	}
 
 	for _, dst := range driverConfig.Tmpfs {
@@ -1873,10 +1919,29 @@ func (d *Driver) containerMounts(task *drivers.TaskConfig, driverConfig *TaskCon
 			Options:     options,
 			Type:        "tmpfs",
 		}
-		binds = append(binds, bind)
+		mounts = append(mounts, bind)
 	}
 
-	return binds, nil
+	return mounts, nil
+}
+
+func (d *Driver) containerVolumes(task *drivers.TaskConfig, driverConfig *TaskConfig) ([]*api.NamedVolume, error) {
+	var volumes []*api.NamedVolume
+	for _, m := range driverConfig.Mounts {
+		if m.Type != "volume" {
+			continue
+		}
+		if !d.config.Volumes.Enabled {
+			return nil, fmt.Errorf("volumes are disabled; cannot mount volume: %q", m.Source)
+		}
+		volumes = append(volumes, &api.NamedVolume{
+			Name:    m.Source,
+			Dest:    m.Target,
+			Options: m.PodmanOptions(),
+		})
+	}
+
+	return volumes, nil
 }
 
 func (d *Driver) portMappings(taskCfg *drivers.TaskConfig, driverCfg TaskConfig) ([]api.PortMapping, error) {
